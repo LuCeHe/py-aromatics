@@ -16,7 +16,9 @@ import os
 import shutil
 import tarfile
 import wave
+import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
@@ -517,6 +519,109 @@ def _read_wav_mono(path: str) -> np.ndarray:
     return x
 
 
+# ---------------------------------------------------------------------------
+# Speech Commands: one int16 array instead of one WAV open per example
+# ---------------------------------------------------------------------------
+# Reading 4 small WAVs per step from a network file system dominated SC10
+# training time (~75% of wall time, GPU ~10% busy). The cache stores every
+# 16 kHz mono 16-bit clip, padded/truncated to 1 s, as int16 rows; values are
+# identical to ``_read_wav_mono`` (int16 / 32768, zero padding). Clips with any
+# other format are not cached and keep the WAV path. Set
+# ``PYAROMATICS_NO_WAV_CACHE=1`` to disable.
+
+_WAV_CACHE_NAME = "wav_int16_v1"
+_WAV_CACHE: Dict[str, Tuple[np.ndarray, int]] = {}
+_WAV_CACHE_LOCK = threading.Lock()
+
+
+def _read_wav_int16_1s(path: str) -> Optional[np.ndarray]:
+    """1 s int16 clip if the WAV is 16 kHz mono 16-bit, else None."""
+    with wave.open(path, "rb") as w:
+        if w.getnchannels() != 1 or w.getsampwidth() != 2 or w.getframerate() != _SC_RATE:
+            return None
+        raw = w.readframes(w.getnframes())
+    x = np.frombuffer(raw, dtype=np.int16)
+    out = np.zeros(_SC_RATE, dtype=np.int16)
+    n = min(_SC_RATE, x.shape[0])
+    out[:n] = x[:n]
+    return out
+
+
+def _build_wav_cache(hf_dir: str, paths: Sequence[str], n_threads: int = 32) -> Tuple[np.ndarray, List[str]]:
+    paths = sorted(set(paths))
+    arr = np.zeros((len(paths), _SC_RATE), dtype=np.int16)
+    ok = np.zeros(len(paths), dtype=bool)
+
+    def _one(i: int) -> None:
+        x = _read_wav_int16_1s(paths[i])
+        if x is not None:
+            arr[i] = x
+            ok[i] = True
+
+    with ThreadPoolExecutor(max_workers=n_threads) as ex:
+        list(ex.map(_one, range(len(paths))))
+    kept = [p for p, k in zip(paths, ok) if k]
+    skipped = [p for p, k in zip(paths, ok) if not k]
+    arr = arr[ok]
+    base = os.path.join(hf_dir, _WAV_CACHE_NAME)
+    tmp = f"{base}.tmp{os.getpid()}"
+    try:
+        with open(tmp + ".npy", "wb") as f:
+            np.save(f, arr)
+        with open(tmp + ".txt", "w", encoding="utf-8") as f:
+            f.write("".join(f"+{p}\n" for p in kept) + "".join(f"-{p}\n" for p in skipped))
+        # paths first, then array: a reader that sees the .npy also sees the matching .txt
+        os.replace(tmp + ".txt", base + ".txt")
+        os.replace(tmp + ".npy", base + ".npy")
+    except OSError as e:  # read-only data dir: keep the in-memory cache only
+        print(f"[warn] could not write WAV cache in {hf_dir}: {e}")
+        for ext in (".npy", ".txt"):
+            if os.path.exists(tmp + ext):
+                os.remove(tmp + ext)
+    return arr, kept
+
+
+def load_wav_cache(hf_dir: str, dataset: DatasetDict) -> int:
+    """Load (or build once) the int16 cache for ``dataset`` and register it for the collator.
+
+    Returns the number of cached clips (0 when disabled)."""
+    if os.environ.get("PYAROMATICS_NO_WAV_CACHE", "0") not in ("", "0"):
+        return 0
+    want = set()
+    for split in dataset.values():
+        if "audio_path" in split.column_names:
+            want.update(split["audio_path"])
+    if not want:
+        return 0
+    base = os.path.join(hf_dir, _WAV_CACHE_NAME)
+    arr = kept = None
+    if os.path.isfile(base + ".npy") and os.path.isfile(base + ".txt"):
+        with open(base + ".txt", "r", encoding="utf-8") as f:
+            lines = [ln for ln in f.read().split("\n") if ln]
+        kept = [ln[1:] for ln in lines if ln[0] == "+"]
+        known = {ln[1:] for ln in lines}
+        arr = np.load(base + ".npy")
+        if arr.shape != (len(kept), _SC_RATE) or not want.issubset(known):
+            arr = kept = None  # stale or partial: rebuild
+    if arr is None:
+        import time
+        t0 = time.time()
+        arr, kept = _build_wav_cache(hf_dir, want)
+        print(f"[ok] built WAV cache {base}.npy: {len(kept)} clips in {time.time() - t0:.0f} s")
+    with _WAV_CACHE_LOCK:
+        for i, p in enumerate(kept):
+            _WAV_CACHE[p] = (arr, i)
+    return len(kept)
+
+
+def _cached_wav(path: str) -> Optional[np.ndarray]:
+    hit = _WAV_CACHE.get(path)
+    if hit is None:
+        return None
+    arr, i = hit
+    return arr[i].astype(np.float32) / 32768.0
+
+
 def _sc_label_folders(raw_dir: str) -> List[str]:
     skip = {"_background_noise_"}
     names = []
@@ -807,6 +912,7 @@ def get_timeseries_dataset(
             else:
                 raise FileNotFoundError(_missing_msg(kind, name, hf_dir))
         dataset = load_from_disk(hf_dir)
+        load_wav_cache(hf_dir, dataset)
         meta_path = os.path.join(hf_dir, "meta.json")
         with open(meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
@@ -852,7 +958,9 @@ class TimeSeriesCollator:
         xs = []
         for ex in batch:
             if "audio_path" in ex and ex["audio_path"]:
-                wav = _read_wav_mono(ex["audio_path"])
+                wav = _cached_wav(ex["audio_path"])
+                if wav is None:
+                    wav = _read_wav_mono(ex["audio_path"])
                 xs.append(torch.as_tensor(wav, dtype=torch.float32).unsqueeze(-1))
             else:
                 xs.append(torch.as_tensor(ex["inputs"], dtype=torch.float32))
