@@ -409,7 +409,11 @@ def get_mqar_dataset(
             independent_rows=False if use_sequential_rng else None,
         )
         dsd.save_to_disk(data_path)
-    dsd = DatasetDict.load_from_disk(data_path)
+    # Random batch reads from the memory-mapped Arrow files on a network file system took
+    # ~70% of MQAR4096 training time (~1 it/s, GPU ~1% busy). Load the splits into RAM
+    # once (~10 GB for mqar4096); ``mqarmmap`` in notes keeps the memory-mapped files.
+    in_memory = 'mqarmmap' not in notes
+    dsd = DatasetDict.load_from_disk(data_path, keep_in_memory=in_memory)
 
     if use_trl_aligned_labels:
         def _batched_trl_align(batch):
@@ -420,6 +424,7 @@ def get_mqar_dataset(
             _batched_trl_align,
             batched=True,
             desc="MQAR TRL-aligned labels",
+            keep_in_memory=in_memory,
         )
     return dsd
 
