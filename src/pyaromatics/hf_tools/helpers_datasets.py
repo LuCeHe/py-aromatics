@@ -426,6 +426,10 @@ def get_mqar_dataset(
             desc="MQAR TRL-aligned labels",
             keep_in_memory=in_memory,
         )
+    # Rows as numpy arrays: the collator stacks them in one call instead of converting
+    # Python lists of ints row by row. ``mqarlists`` keeps Python lists.
+    if 'mqarlists' not in notes:
+        dsd = dsd.with_format("numpy")
     return dsd
 
 

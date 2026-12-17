@@ -2,12 +2,27 @@ import random
 from transformers import PreTrainedTokenizerBase
 from typing import Optional, Dict, List, Union
 
+import numpy as np
 import torch
 
 from pyaromatics.hf_tools.in_batch_docs import build_in_batch_docs
 from pyaromatics.stay_organized.utils import str2val
 
 
+
+
+def _stack_or_pad(seqs, padding_value) -> torch.Tensor:
+    """Batch token sequences: one stack when all rows are equal-length arrays, else pad.
+
+    Converting Python lists of ints to tensors one row at a time cost ~19 ms per
+    16x4096 MQAR batch; datasets formatted as numpy hand over arrays instead."""
+    if all(isinstance(x, np.ndarray) for x in seqs) and len({x.shape for x in seqs}) == 1:
+        return torch.from_numpy(np.stack(seqs)).long()
+    return torch.nn.utils.rnn.pad_sequence(
+        [torch.as_tensor(x) for x in seqs],
+        batch_first=True,
+        padding_value=padding_value,
+    )
 
 
 class SimplestLMCollator:
@@ -34,18 +49,12 @@ class SimplestLMCollator:
             outputs['labels'] = outputs['input_ids'].clone()
 
         else:
-            outputs['input_ids'] = torch.nn.utils.rnn.pad_sequence(
-                [torch.tensor(example['input_ids']) for example in batch],
-                batch_first=True,
-                padding_value=self.tokenizer.pad_token_id
+            outputs['input_ids'] = _stack_or_pad(
+                [example['input_ids'] for example in batch], self.tokenizer.pad_token_id
             )
             outputs['attention_mask'] = (outputs['input_ids'] != self.tokenizer.pad_token_id).long()
             if 'labels' in batch[0]:
-                outputs['labels'] = torch.nn.utils.rnn.pad_sequence(
-                    [torch.tensor(example['labels']) for example in batch],
-                    batch_first=True,
-                    padding_value=-100
-                )
+                outputs['labels'] = _stack_or_pad([example['labels'] for example in batch], -100)
             else:
                 outputs['labels'] = outputs['input_ids'].clone()
 
