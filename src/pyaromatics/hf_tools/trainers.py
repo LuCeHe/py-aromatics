@@ -104,7 +104,52 @@ if is_torch_xla_available():
 logger = logging.get_logger(__name__)
 
 
+# TRL's SFTTrainer.compute_loss logs the mean entropy over labelled tokens, but computes it at
+# every position (log_softmax over the vocab for B x T tokens). On MQAR only ~64 of 4096
+# positions carry a label, so this logging-only step took ~30% of a training step. We compute
+# it at the labelled positions only; the logged value is the same (other positions are
+# multiplied by a zero mask in TRL). PYAROMATICS_TRL_FULL_ENTROPY=1 keeps TRL's original.
+import contextvars
+import os as _os
+import trl.trainer.sft_trainer as _trl_sft
+
+_ENTROPY_MASK = contextvars.ContextVar("pyaromatics_entropy_mask", default=None)
+_trl_entropy_from_logits = _trl_sft.entropy_from_logits
+
+
+def _masked_entropy_from_logits(logits, *args, **kwargs):
+    mask = _ENTROPY_MASK.get()
+    if mask is None or tuple(mask.shape) != tuple(logits.shape[:-1]) or mask.device != logits.device:
+        return _trl_entropy_from_logits(logits, *args, **kwargs)
+    out = torch.zeros(logits.shape[:-1], dtype=logits.dtype, device=logits.device)
+    if bool(mask.any()):
+        out[mask] = _trl_entropy_from_logits(logits[mask], *args, **kwargs).to(out.dtype)
+    return out
+
+
+if _os.environ.get("PYAROMATICS_TRL_FULL_ENTROPY", "") != "1":
+    _trl_sft.entropy_from_logits = _masked_entropy_from_logits
+
+
+def _shifted_label_mask(inputs):
+    if not hasattr(inputs, "get") or "shift_labels" in inputs:
+        return None
+    labels = inputs.get("labels")
+    if not isinstance(labels, torch.Tensor) or labels.dim() != 2:
+        return None
+    return labels[..., 1:] != -100
+
+
 class TimeInterruptTrainer(SFTTrainer):
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        token = _ENTROPY_MASK.set(_shifted_label_mask(inputs))
+        try:
+            return super().compute_loss(
+                model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+            )
+        finally:
+            _ENTROPY_MASK.reset(token)
 
     def evaluation_loop(
             self,
